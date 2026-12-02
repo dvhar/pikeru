@@ -17,6 +17,8 @@ mod mouse;
 use mouse::mouse_area;
 mod style;
 mod theme;
+#[cfg(test)]
+mod picker_tests;
 use iced::{
     advanced::widget::Id,
     Rectangle, Padding,
@@ -586,8 +588,8 @@ enum SearchEvent {
     NewView(Vec<usize>),
     AddView(Vec<usize>),
     AddSemantics(Vec<(String,String)>),
-    Results(Vec<(usize, i64)>, u8, usize, String),
-    Search(String),
+    Results(Vec<(usize, i64)>, u8, usize, String, u64),
+    Search(String, u64),
 }
 
 #[derive(Debug, Clone)]
@@ -613,14 +615,11 @@ enum Message {
     Init((USender<FItem>, USender<Inochan>, USender<SearchEvent>, USender<RecMsg>)),
     NextItem(FItem),
     LoadThumbs,
-    LeftPreClick(usize),
-    /// (index captured when the widget was built, path of that item, always-valid)
-    LeftClick(usize, String, bool),
-    /// Index captured when the widget was built; inotify can make it stale.
-    MiddleClick(usize),
-    /// (index captured when the widget was built, path of that item; empty
-    /// path means the preview pane itself)
-    RightClick(usize, String),
+    LeftPreClick(String),
+    LeftClick(String, bool),
+    MiddleClick(String),
+    /// None means the preview pane itself was clicked.
+    RightClick(Option<String>),
     PathTxtInput(String),
     SearchTxtInput(String),
     Shift(bool),
@@ -697,13 +696,14 @@ struct FItemb {
     label: String,
     ftype: FType,
     thumb_handle: Option<Handle>,
+    thumb_loading: bool,
     items_idx: usize,
     display_idx: usize,
     sel: bool,
     nav_id: u8,
     mtime: i64,
     size: u64,
-    view_id: u8,
+    view_id: u64,
     vid: bool,
     gif: bool,
     svg: bool,
@@ -980,11 +980,11 @@ struct FilePicker {
     scroll_id: scrollable::Id,
     items: Vec<FItem>,
     displayed: Vec<usize>,
-    end_idx: usize,
     dirs: Vec<String>,
     pathbar: String,
     searchbar: String,
     search_running: bool,
+    search_request: u64,
     recurse_state: RecState,
     thumb_sender: Option<USender<FItem>>,
     nproc: usize,
@@ -995,7 +995,7 @@ struct FilePicker {
     ctrl_pressed: bool,
     shift_pressed: bool,
     nav_id: u8,
-    view_id: u8,
+    view_id: u64,
     view_image: (usize, Preview),
     scroll_offset: scrollable::AbsoluteOffset,
     ino_updater: Option<USender<Inochan>>,
@@ -1083,7 +1083,6 @@ impl Application for FilePicker {
             Self {
                 conf,
                 items: vec![],
-                end_idx: 0,
                 displayed: vec![],
                 thumb_sender: None,
                 nproc: num_cpus::get() * 2,
@@ -1093,9 +1092,10 @@ impl Application for FilePicker {
                 pathbar: String::new(),
                 searchbar: String::new(),
                 search_running: false,
+                search_request: 0,
                 recurse_state: RecState::Stop,
                 icons: Arc::new(Icons::new(ts, icon_theme, no_cache)),
-                clicktimer: ClickTimer{ idx:0, time: Instant::now() - Duration::from_secs(1), preclicked: None},
+                clicktimer: ClickTimer::default(),
                 ctrl_pressed: false,
                 shift_pressed: false,
                 scroll_id: scrollable::Id::unique(),
@@ -1165,33 +1165,29 @@ impl Application for FilePicker {
                 self.row_sizes.borrow_mut().reset(false);
             },
             Message::InoCreate(file) => {
-                // A rename/move reports DELETE then CREATE, and inotify can
-                // report the same path more than once. Reuse the existing
-                // entry instead of appending a duplicate.
-                if self.items.iter().any(|item| item.path == file) {
+                if self.item_by_path(&file).is_some() {
                     return Command::none();
                 }
                 let mut item = FItem::new(file.as_str().into(), self.nav_id);
-                let len = self.items.len();
-                item.items_idx = len;
-                // Respect hidden filtering and the active search view; only
-                // append when the item is meant to be visible. Anything else
-                // gets no display position (usize::MAX) rather than a stale one.
-                item.display_idx = if self.searchbar.is_empty() && (self.conf.show_hidden || !item.hidden) {
-                    self.displayed.push(len);
-                    self.displayed.len() - 1
-                } else {
-                    usize::MAX
-                };
-                if let Some(ts) = self.thumb_sender.as_ref() {
-                    tokio::spawn(item.clone().load(ts.clone(), self.icons.clone(), self.conf.thumb_size as u32));
+                let idx = self.items.len();
+                let searchable = self.conf.show_hidden || !item.hidden;
+                let visible = self.searchbar.is_empty() && searchable;
+                item.items_idx = idx;
+                if visible {
+                    item.display_idx = self.displayed.len();
+                    self.displayed.push(idx);
                 }
                 self.items.push(item);
-                self.end_idx += 1;
-                return self.update(Message::LoadThumbs);
+                self.add_searcher_items(vec![file], if searchable { vec![idx] } else { vec![] });
+                self.refresh_search();
+                if visible {
+                    self.row_sizes.borrow_mut().reset(true);
+                    return self.update(Message::LoadThumbs);
+                }
             },
             Message::InoDelete(file) => {
                 if let Some(i) = self.items.iter().position(|x|x.path == file) {
+                    self.clicktimer.forget(&file);
                     let was_previewed = self.view_image.0 == i;
                     // The item may not be in displayed (e.g. hidden, or
                     // filtered out by the search); find its display position
@@ -1203,13 +1199,10 @@ impl Application for FilePicker {
                     // positions only shift if the deleted item was on screen.
                     self.items.iter_mut().for_each(|m|{
                         if m.items_idx > i { m.items_idx-=1 };
-                        if was_viewed && m.display_idx > dix { m.display_idx-=1 };
+                        if was_viewed && m.display_idx != usize::MAX && m.display_idx > dix { m.display_idx-=1 };
                     });
                     self.displayed.iter_mut().for_each(|m| if *m > i { *m-=1 });
                     self.items.remove(i);
-                    if i < self.end_idx {
-                        self.end_idx -= 1;
-                    }
                     // Keep view_image pointing at the same item when a
                     // preceding item is removed.
                     if !was_previewed && self.view_image.0 > i {
@@ -1217,6 +1210,9 @@ impl Application for FilePicker {
                     }
                     if was_viewed {
                         self.displayed.remove(dix);
+                        if dix < self.last_loaded {
+                            self.last_loaded -= 1;
+                        }
                         // Select an adjacent item so sequential deletes work
                         // smoothly. While previewing, jump to the next
                         // previewable item; otherwise just move to the next
@@ -1247,7 +1243,8 @@ impl Application for FilePicker {
                         // screen (hidden/filtered); close the preview.
                         self.view_image = (0, Preview::None);
                     }
-                    self.update_searcher_items(self.items.iter().map(|item|item.path.clone()).collect());
+                    self.update_searcher_items();
+                    self.request_search();
                 }
             },
             Message::RunCmd(i) => return self.run_command(i),
@@ -1355,18 +1352,11 @@ impl Application for FilePicker {
             Message::SetRecursive(rec) => {
                 self.recursive_search = rec;
                 if let Some(rs) = self.recurse_updater.as_ref() {
-                    if !matches!(rs.send(RecMsg::SetRecursive(rec)), Ok(_)) {
-                        if !rec { // reset searchable items in case already recursed
-                            let items = self.items[..self.end_idx].iter().map(|item|item.path.clone()).collect::<Vec<_>>();
-                            let iidxs = self.items[..self.end_idx].iter().map(|item|item.items_idx).collect::<Vec<_>>();
-                            if let Some(ref mut sender) = self.search_commander {
-                                let a = sender.send(SearchEvent::NewItems(items, self.nav_id));
-                                let b = sender.send(SearchEvent::NewView(iidxs));
-                                match (a,b) { (Ok(_),Ok(_)) => {}, _ => self.search_commander = None, };
-                            }
-                        }
-                    } else { self.recurse_updater = None; }
+                    if rs.send(RecMsg::SetRecursive(rec)).is_err() {
+                        self.recurse_updater = None;
+                    }
                 }
+                self.update_searcher_visible(self.search_candidates());
             },
             Message::ShowHidden(show) => {
                 self.conf.show_hidden = show;
@@ -1374,17 +1364,12 @@ impl Application for FilePicker {
                 if !show {
                     self.enable_sel_button = self.conf.saving() || self.conf.dir() || self.items.iter().any(|item|item.sel);
                 }
-                let end = if self.searchbar.is_empty() { self.end_idx } else { self.displayed.len() };
-                let displayed = self.items[..end].iter().enumerate().filter_map(|(i,item)| {
-                    if show || !item.hidden { Some(i)
-                    } else { None }
-                }).collect();
+                let displayed = self.search_candidates();
+                self.update_searcher_visible(displayed);
                 if self.searchbar.is_empty() {
-                    self.displayed = displayed;
+                    self.displayed = self.directory_view();
                     self.prune_selection();
                     return self.update(Message::Sort(self.conf.sort_by));
-                } else {
-                    self.update_searcher_visible(displayed);
                 }
             },
             Message::ChangeView => {
@@ -1611,82 +1596,60 @@ impl Application for FilePicker {
                 if self.searchbar.is_empty() {
                     self.search_running = false;
                     self.recurse_state = RecState::Stop;
-                    self.displayed = self.items[..self.end_idx].iter().enumerate().filter_map(|(i,item)| {
-                        if self.conf.show_hidden || !item.hidden {
-                            Some(i)
-                        } else {None}
-                    }).collect();
+                    self.displayed = self.directory_view();
                     self.prune_selection();
                     return self.update(Message::Sort(self.conf.sort_by));
-                } else if !self.search_running{
-                    if let Some(sc) = self.search_commander.as_ref() {
-                        if matches!(sc.send(SearchEvent::Search(self.searchbar.clone())), Ok(_)) {
-                            self.search_running = true;
-                            if self.recurse_state != RecState::Run {
-                                if let Some(ru) = self.recurse_updater.as_ref() {
-                                    if let Ok(_) = ru.send(RecMsg::FetchMore(self.nav_id, true)) {
-                                        self.recurse_state = RecState::Run;
-                                    }
-                                }
+                } else if !self.search_running {
+                    self.request_search();
+                    if self.search_running && self.recurse_state != RecState::Run {
+                        if let Some(ru) = self.recurse_updater.as_ref() {
+                            if ru.send(RecMsg::FetchMore(self.nav_id, true)).is_ok() {
+                                self.recurse_state = RecState::Run;
                             }
-                        } else { self.search_commander = None; }
+                        }
                     }
                 }
             },
             Message::SearchResult(res) => {
-                let mut still_running = false;
-                if let SearchEvent::Results(res, nav_id, num_items, term) = *res {
-                    if nav_id == self.nav_id && !self.searchbar.is_empty() {
-                        // Only items matched by the search have a display position.
-                        self.items.iter_mut().for_each(|item| item.display_idx = usize::MAX);
-                        self.displayed = res[..1000.min(res.len())].into_iter().enumerate().filter_map(|(di,ii)|{
-                            self.items.get_mut(ii.0).map(|item|{
-                                item.display_idx = di;
-                                ii.0
-                            })
-                        }).collect();
-                        self.prune_selection();
-                        let _ = self.update(Message::LoadThumbs);
-                        if term != self.searchbar || num_items != self.items.len() {
-                            if let Some(sc) = self.search_commander.as_ref() {
-                                if matches!(sc.send(SearchEvent::Search(self.searchbar.clone())), Ok(_)) {
-                                    still_running = true;
-                                } else { self.search_commander = None; }
-                            }
-                        }
-                        self.row_sizes.borrow_mut().reset(true);
+                if let SearchEvent::Results(res, nav_id, num_items, term, request) = *res {
+                    // A newer request may have reindexed the items after a deletion.
+                    if nav_id != self.nav_id || request != self.search_request || self.searchbar.is_empty() {
+                        return Command::none();
                     }
+                    self.search_running = false;
+                    self.items.iter_mut().for_each(|item| item.display_idx = usize::MAX);
+                    self.displayed = res.into_iter().take(1000).map(|(i, _)| i).collect();
+                    for (di, &i) in self.displayed.iter().enumerate() {
+                        self.items[i].display_idx = di;
+                    }
+                    self.prune_selection();
+                    let _ = self.update(Message::LoadThumbs);
+                    if term != self.searchbar || num_items != self.items.len() {
+                        self.request_search();
+                    }
+                    self.row_sizes.borrow_mut().reset(true);
                 }
-                self.search_running = still_running;
             },
             Message::NextRecurse(mut next_items, nav_id) => {
                 if nav_id == self.nav_id {
                     let mut new_displayed = vec![];
                     let paths = next_items.iter_mut().enumerate().map(|(i,fitem)| {
                         fitem.items_idx = self.items.len() + i;
-                        if self.conf.show_hidden || !fitem.hidden {
+                        if self.recursive_search && (self.conf.show_hidden || !fitem.hidden) {
                             new_displayed.push(fitem.items_idx);
                         }
                         fitem.path.clone()
                     }).collect();
-                    if let Some(sender) = self.search_commander.as_ref() {
+                    if self.search_commander.is_some() {
                         self.items.append(&mut next_items);
-                        let a = sender.send(SearchEvent::AddItems(paths));
-                        let b = sender.send(SearchEvent::AddView(new_displayed));
-                        match (a,b) {
-                            (Ok(_),Ok(_)) => {
-                                if !self.search_running {
-                                    _ = sender.send(SearchEvent::Search(self.searchbar.clone()));
+                        self.add_searcher_items(paths, new_displayed);
+                        self.refresh_search();
+                        if self.search_commander.is_some() && self.recurse_state != RecState::Stop {
+                            if let Some(ru) = self.recurse_updater.as_ref() {
+                                if ru.send(RecMsg::FetchMore(nav_id, true)).is_err() {
+                                    self.recurse_updater = None;
                                 }
-                                if self.recurse_state != RecState::Stop {
-                                    if let Some(ru) = self.recurse_updater.as_ref() {
-                                        if matches!(ru.send(RecMsg::FetchMore(nav_id, true)), Err(_)) {
-                                            self.recurse_updater = None;
-                                        }
-                                    }
-                                }
-                            },
-                            _ => self.search_commander = None,
+                            }
                         }
                     }
                 }
@@ -1725,48 +1688,31 @@ impl Application for FilePicker {
                 let mut di: usize = 0;
                 while di < self.displayed.len() && max_load > 0 {
                     let ii = self.displayed[di];
-                    if self.items[ii].not_loaded() {
-                        if let Some(ts) = self.thumb_sender.as_ref() {
-                            let path = self.items[ii].path.clone();
-                            let mut item = mem::replace(&mut self.items[ii], FItem::placeholder(ii, di, &path));
-                            item.view_id = self.view_id;
-                            tokio::spawn(item.load(ts.clone(), self.icons.clone(), self.conf.thumb_size as u32));
-                            max_load -= 1;
-                        }
+                    if self.start_thumbnail(ii) {
+                        max_load -= 1;
                     }
                     di += 1;
                 }
                 self.last_loaded = di;
             },
-            Message::NextItem(mut doneitem) => {
+            Message::NextItem(doneitem) => {
                 if doneitem.nav_id == self.nav_id {
-                    let keep_view = doneitem.view_id == self.view_id;
-                    // Identify the slot by path. The index it was created with
-                    // is stale once inotify adds or removes items, and a blank
-                    // placeholder (LoadThumbs) keeps the path of the item it
-                    // stands in for.
-                    let target = self.items.iter().position(|it| it.path == doneitem.path);
-                    if let Some(k) = target {
-                        doneitem.items_idx = k;
-                        doneitem.display_idx = self.items[k].display_idx;
-                        self.items[k] = doneitem;
+                    let target = match self.items.get(doneitem.items_idx) {
+                        Some(item) if item.path == doneitem.path => Some(doneitem.items_idx),
+                        _ => self.item_by_path(&doneitem.path),
+                    };
+                    let view_id = doneitem.view_id;
+                    if let Some(i) = target {
+                        self.items[i].finish_thumbnail(doneitem);
                     }
-                    if keep_view {
-                        let mut prev_di = self.last_loaded;
-                        while prev_di < self.displayed.len() {
-                            let i = self.dtoi(prev_di);
-                            if self.items[i].not_loaded() {
-                                if let Some(ts) = self.thumb_sender.as_ref() {
-                                    let path = self.items[i].path.clone();
-                                    let mut nextitem = mem::replace(&mut self.items[i], FItem::placeholder(i, prev_di, &path));
-                                    nextitem.view_id = self.view_id;
-                                    tokio::spawn(nextitem.load(ts.clone(), self.icons.clone(), self.conf.thumb_size as u32));
-                                }
+                    if view_id == self.view_id {
+                        while self.last_loaded < self.displayed.len() {
+                            let i = self.displayed[self.last_loaded];
+                            self.last_loaded += 1;
+                            if self.start_thumbnail(i) {
                                 break;
                             }
-                            prev_di += 1;
                         }
-                        self.last_loaded = prev_di + 1;
                     }
                 }
             },
@@ -1779,6 +1725,7 @@ impl Application for FilePicker {
                 return self.update(Message::LoadDir);
             }
             Message::LoadDir => {
+                self.clicktimer = ClickTimer::default();
                 self.view_image = (0, Preview::None);
                 self.last_clicked.new = false;
                 self.update_scroll(0.0);
@@ -1838,11 +1785,15 @@ impl Application for FilePicker {
                 if self.new_path.basename.is_empty() {
                     return Command::none()
                 }
+                let mut renamed = false;
                 if let Some(ref mut item) = self.items.iter_mut().find(|i|i.sel) {
                     match OsCmd::new("mv").arg(&item.path).arg(&self.new_path.full_path).output() {
                         Ok(output) if output.status.success() => {
+                            self.clicktimer.forget(&item.path);
                             (item.label, item.hidden) = make_label(&self.new_path.full_path);
                             item.path = mem::take(&mut self.new_path.full_path);
+                            item.thumb_loading = false;
+                            renamed = true;
                         },
                         Err(e) => {
                             let err = format!("Error renaming {} to {}: {}", item.path, self.new_path.basename, e);
@@ -1861,6 +1812,11 @@ impl Application for FilePicker {
                     FModal::Error(_) => {},
                     _ => self.modal = FModal::None,
                 }
+                if renamed {
+                    self.update_searcher_items();
+                    self.request_search();
+                    return self.update(Message::LoadThumbs);
+                }
             }
             Message::NewDir(confirmed) => if confirmed {
                     let path = Path::new(&self.dirs[0]).join(&self.new_path.basename);
@@ -1877,18 +1833,18 @@ impl Application for FilePicker {
                 },
             Message::NewPathInput(path) => self.new_path.update(path),
             Message::CloseModal => self.modal = FModal::None,
-            Message::MiddleClick(iidx) => self.click_item(iidx, false, true, false),
-            Message::LeftPreClick(iidx) => self.clicktimer.preclick(iidx),
-            Message::LeftClick(_iidx, path, always_valid) => {
-                // The index was captured when the widget was built; inotify can
-                // add or remove items before this lands, so trust the path.
-                let Some(iidx) = self.item_by_path(&path) else {
-                    self.last_clicked = LastClicked::default();
-                    self.clicktimer.reset();
-                    self.view_image = (0, Preview::None);
+            Message::MiddleClick(path) => {
+                if let Some(iidx) = self.visible_item_by_path(&path) {
+                    self.click_item(iidx, false, true, false);
+                }
+            },
+            Message::LeftPreClick(path) => self.clicktimer.preclick(path),
+            Message::LeftClick(path, always_valid) => {
+                let Some(iidx) = self.visible_item_by_path(&path) else {
+                    self.clicktimer.preclicked = None;
                     return Command::none();
                 };
-                match self.clicktimer.click(iidx, always_valid) {
+                match self.clicktimer.click(path, always_valid) {
                     ClickType::Single => self.click_item(iidx, self.shift_pressed, self.ctrl_pressed, iidx == self.view_image.0),
                     ClickType::Double => {
                         self.items.iter_mut().for_each(|item| item.sel = false);
@@ -1901,13 +1857,9 @@ impl Application for FilePicker {
                 }
                 return text_input::focus(self.unfocus_id.clone());
             },
-            Message::RightClick(_iidx, path) => {
-                // An empty path is the preview pane itself being clicked.
-                if !path.is_empty() {
-                    let Some(iidx) = self.item_by_path(&path) else {
-                        self.last_clicked = LastClicked::default();
-                        self.clicktimer.reset();
-                        self.view_image = (0, Preview::None);
+            Message::RightClick(path) => {
+                if let Some(path) = path {
+                    let Some(iidx) = self.visible_item_by_path(&path) else {
                         return Command::none();
                     };
                     let item = &self.items[iidx];
@@ -2200,8 +2152,8 @@ impl Application for FilePicker {
                                    .align_x(alignment::Horizontal::Center)
                                    .align_y(alignment::Vertical::Center)
                                    .width(Length::Fill).height(Length::Fill))
-                        .on_right_press(Message::RightClick(0, String::new()))
-                        .on_release(Message::LeftClick(self.view_image.0, pvpath.clone(), true))
+                        .on_right_press(Message::RightClick(None))
+                        .on_release(Message::LeftClick(pvpath, true))
                         .into()
                 },
                 Preview::Image(handle) => {
@@ -2212,8 +2164,8 @@ impl Application for FilePicker {
                                    .align_x(alignment::Horizontal::Center)
                                    .align_y(alignment::Vertical::Center)
                                    .width(Length::Fill).height(Length::Fill))
-                        .on_right_press(Message::RightClick(0, String::new()))
-                        .on_release(Message::LeftClick(self.view_image.0, pvpath.clone(), true))
+                        .on_right_press(Message::RightClick(None))
+                        .on_release(Message::LeftClick(pvpath, true))
                         .into()
                 },
                 Preview::Gif(frames) => {
@@ -2224,8 +2176,8 @@ impl Application for FilePicker {
                                    .align_x(alignment::Horizontal::Center)
                                    .align_y(alignment::Vertical::Center)
                                    .width(Length::Fill).height(Length::Fill))
-                        .on_right_press(Message::RightClick(0, String::new()))
-                        .on_release(Message::LeftClick(self.view_image.0, pvpath.clone(), true))
+                        .on_right_press(Message::RightClick(None))
+                        .on_release(Message::LeftClick(pvpath, true))
                         .into()
                 },
                 Preview::None => {
@@ -2649,7 +2601,27 @@ impl FItem {
     fn isdir(self: &Self) -> bool { self.ftype == FType::Dir }
 
     #[inline]
-    fn not_loaded(self: &Self) -> bool { self.thumb_handle == None && !self.path.is_empty() }
+    fn begin_thumbnail(&mut self, view_id: u64) -> Option<Self> {
+        if self.thumb_loading || self.thumb_handle.is_some() {
+            return None;
+        }
+        // Keep the row and its metadata available while decoding.
+        self.thumb_loading = true;
+        self.view_id = view_id;
+        Some(self.clone())
+    }
+
+    fn finish_thumbnail(&mut self, result: Self) {
+        if self.thumb_loading && self.view_id == result.view_id {
+            self.thumb_loading = false;
+            let FItemb { thumb_handle, ftype, vid, gif, svg, .. } = *result.0;
+            self.thumb_handle = thumb_handle;
+            self.ftype = ftype;
+            self.vid = vid;
+            self.gif = gif;
+            self.svg = svg;
+        }
+    }
 
     fn display_row(&self, last_clicked: &LastClicked, font: Option<iced::Font>) -> (bool, Element<'static, Message>) {
         let mut row = Row::new();
@@ -2699,10 +2671,10 @@ impl FItem {
             (false, false) => {
                 mouse_area(container(row).height(ROW_HEIGHT).width(Length::Fill))
             },
-        }.on_release(Message::LeftClick(idx, path.clone(), false))
-            .on_press(Message::LeftPreClick(idx))
-            .on_right_press(Message::RightClick(idx, path.clone()))
-            .on_middle_press(Message::MiddleClick(idx));
+        }.on_release(Message::LeftClick(path.clone(), false))
+            .on_press(Message::LeftPreClick(path.clone()))
+            .on_right_press(Message::RightClick(Some(path.clone())))
+            .on_middle_press(Message::MiddleClick(path));
         match (last_clicked.iidx, last_clicked.new) {
             (i, true) if i == idx => {
                 (true, wrapper::locator(clickable).send_info(move|a,b|Message::PositionInfo(Pos::Item,a,b), true).into())
@@ -2749,10 +2721,10 @@ impl FItem {
             (false, false) => {
                 mouse_area(container(col).padding(PAD))
             },
-        }.on_release(Message::LeftClick(idx, path.clone(), false))
-            .on_press(Message::LeftPreClick(idx))
-            .on_right_press(Message::RightClick(idx, path.clone()))
-            .on_middle_press(Message::MiddleClick(idx));
+        }.on_release(Message::LeftClick(path.clone(), false))
+            .on_press(Message::LeftPreClick(path.clone()))
+            .on_right_press(Message::RightClick(Some(path.clone())))
+            .on_middle_press(Message::MiddleClick(path));
         match (last_clicked.iidx, last_clicked.new) {
             (i, true) if i == idx => {
                 (true, wrapper::locator(clickable).send_info(move|a,b|Message::PositionInfo(Pos::Item,a,b), true).into())
@@ -2798,17 +2770,6 @@ impl FItem {
         }
     }
 
-    /// Blank slot standing in for an item whose thumbnail is decoding. Keeps
-    /// the path so its click handlers still identify the right row; the rest
-    /// is cleared so it draws as empty space.
-    fn placeholder(ii: usize, di: usize, path: &str) -> Self {
-        let mut ret = FItem(Box::new(Default::default()));
-        ret.path = path.to_string();
-        ret.items_idx = ii;
-        ret.display_idx = di;
-        ret
-    }
-
     fn new(pth: PathBuf, nav_id: u8) -> Self {
         let (ftype, mtime, size) = match pth.metadata() {
             Ok(metadata) => {
@@ -2838,8 +2799,9 @@ impl FItem {
             label,
             ftype,
             items_idx: 0,
-            display_idx: 0,
+            display_idx: usize::MAX,
             thumb_handle: None,
+            thumb_loading: false,
             sel: false,
             nav_id,
             view_id: 0,
@@ -3298,6 +3260,17 @@ impl FilePicker {
         if path.is_empty() { None } else { self.items.iter().position(|item| item.path == path) }
     }
 
+    fn visible_item_by_path(&self, path: &str) -> Option<usize> {
+        self.item_by_path(path).filter(|&i| self.items[i].display_idx != usize::MAX)
+    }
+
+    fn start_thumbnail(&mut self, i: usize) -> bool {
+        let Some(sender) = self.thumb_sender.as_ref() else { return false; };
+        let Some(job) = self.items[i].begin_thumbnail(self.view_id) else { return false; };
+        tokio::spawn(job.load(sender.clone(), self.icons.clone(), self.conf.thumb_size as u32));
+        true
+    }
+
     /// Path of the currently previewed item, empty when nothing is previewed.
     fn preview_path(&self) -> String {
         self.items.get(self.view_image.0).map(|item| item.path.clone()).unwrap_or_default()
@@ -3667,30 +3640,61 @@ impl FilePicker {
             }
         }
         self.items = ret;
-        self.end_idx = self.items.len();
         self.items.iter_mut().enumerate().for_each(|(i,item)|item.items_idx = i);
         self.displayed = displayed;
         self.enable_sel_button = self.conf.saving() || self.conf.dir();
         self.prune_selection();
-        self.update_searcher_items(self.items.iter().map(|item|item.path.clone()).collect());
+        self.update_searcher_items();
     }
 
-    fn update_searcher_items(self: &mut Self, searchable: Vec<String>) {
-        // The search loop may be gone; drop the message rather than crash.
-        if let Some(sender) = self.search_commander.clone() {
-            if sender.send(SearchEvent::NewItems(searchable, self.nav_id)).is_err()
-                || sender.send(SearchEvent::NewView(self.displayed.clone())).is_err() {
+    fn directory_view(&self) -> Vec<usize> {
+        self.items.iter().enumerate().filter_map(|(i, item)| {
+            (!item.recursed && (self.conf.show_hidden || !item.hidden)).then_some(i)
+        }).collect()
+    }
+
+    fn search_candidates(&self) -> Vec<usize> {
+        self.items.iter().enumerate().filter_map(|(i, item)| {
+            ((self.recursive_search || !item.recursed) && (self.conf.show_hidden || !item.hidden)).then_some(i)
+        }).collect()
+    }
+
+    fn update_searcher_items(&mut self) {
+        let paths = self.items.iter().map(|item| item.path.clone()).collect();
+        self.send_search_events([
+            SearchEvent::NewItems(paths, self.nav_id),
+            SearchEvent::NewView(self.search_candidates()),
+        ]);
+    }
+
+    fn add_searcher_items(&mut self, paths: Vec<String>, candidates: Vec<usize>) {
+        self.send_search_events([SearchEvent::AddItems(paths), SearchEvent::AddView(candidates)]);
+    }
+
+    fn update_searcher_visible(&mut self, candidates: Vec<usize>) {
+        self.send_search_events([SearchEvent::NewView(candidates)]);
+        self.request_search();
+    }
+
+    fn send_search_events(&mut self, events: impl IntoIterator<Item = SearchEvent>) {
+        if let Some(sender) = self.search_commander.as_ref() {
+            if events.into_iter().any(|event| sender.send(event).is_err()) {
                 self.search_commander = None;
             }
         }
     }
 
-    fn update_searcher_visible(self: &mut Self, displaylist: Vec<usize>) {
-        if let Some(sender) = self.search_commander.clone() {
-            if sender.send(SearchEvent::NewView(displaylist)).is_err()
-                || sender.send(SearchEvent::Search(self.searchbar.clone())).is_err() {
-                self.search_commander = None;
-            }
+    fn request_search(&mut self) {
+        if !self.searchbar.is_empty() {
+            self.search_request = self.search_request.wrapping_add(1);
+            self.send_search_events([SearchEvent::Search(self.searchbar.clone(), self.search_request)]);
+            self.search_running = self.search_commander.is_some();
+        }
+    }
+
+    fn refresh_search(&mut self) {
+        if !self.search_running {
+            self.request_search();
         }
     }
 
@@ -4111,39 +4115,36 @@ enum ClickType {
     Double,
     Pass,
 }
+#[derive(Default)]
 struct ClickTimer {
-    idx: usize,
-    time: Instant,
-    preclicked: Option<(usize, Instant)>,
+    clicked: Option<(String, Instant)>,
+    preclicked: Option<(String, Instant)>,
 }
 impl ClickTimer {
-    /// Forget a pending click so a stale index can't become a double click.
-    fn reset(self: &mut Self) {
-        self.preclicked = None;
+    fn forget(&mut self, path: &str) {
+        if self.preclicked.as_ref().is_some_and(|(p, _)| p == path) {
+            self.preclicked = None;
+        }
+        if self.clicked.as_ref().is_some_and(|(p, _)| p == path) {
+            self.clicked = None;
+        }
     }
-    fn preclick(self: &mut Self, idx: usize) {
-        self.preclicked = Some((idx, Instant::now()));
+
+    fn preclick(&mut self, path: String) {
+        self.preclicked = Some((path, Instant::now()));
     }
-    fn click(self: &mut Self, idx: usize, always_valid: bool) -> ClickType {
-        if !always_valid {
-            match self.preclicked {
-                None => return ClickType::Pass,
-                Some((pidx, inst)) => {
-                    if pidx != idx || inst.elapsed().as_secs() > 1 {
-                        return ClickType::Pass;
-                    }
-                },
-            };
+
+    fn click(&mut self, path: String, always_valid: bool) -> ClickType {
+        let press = self.preclicked.take();
+        if !always_valid && !press.is_some_and(|(p, t)| p == path && t.elapsed().as_secs() <= 1) {
+            return ClickType::Pass;
         }
         let time = Instant::now();
-        let ret = if idx != self.idx || time - self.time > Duration::from_millis(300) {
-            ClickType::Single
-        } else {
-            ClickType::Double
-        };
-        self.idx = idx;
-        self.time = time;
-        ret
+        let double = self.clicked.as_ref().is_some_and(|(p, t)| {
+            p == &path && time - *t <= Duration::from_millis(300)
+        });
+        self.clicked = Some((path, time));
+        if double { ClickType::Double } else { ClickType::Single }
     }
 }
 
@@ -4207,8 +4208,8 @@ async fn search_loop(mut commands: UReceiver<SearchEvent>,
     loop {
         match commands.recv().await {
             Some(SearchEvent::NewItems(paths, nid)) => {
+                nav_id = nid;
                 items = paths.into_iter().map(|path| {
-                    nav_id = nid;
                     let sem = semantics.borrow();
                     let text = sem.get(&path).copied();
                     FileIdx {
@@ -4243,7 +4244,7 @@ async fn search_loop(mut commands: UReceiver<SearchEvent>,
                     }
                 });
             },
-            Some(SearchEvent::Search(term)) => {
+            Some(SearchEvent::Search(term, request)) => {
                 let mut results = displayed.iter().filter_map(|i| {
                     let item = &items[*i];
                     let path = Path::new(item.path.as_str());
@@ -4263,7 +4264,7 @@ async fn search_loop(mut commands: UReceiver<SearchEvent>,
                     }
                 }).collect::<Vec<_>>();
                 results.sort_by(|a,b|b.1.cmp(&a.1));
-                let _ = result_sender.send(SearchEvent::Results(results, nav_id, items.len(), term));
+                let _ = result_sender.send(SearchEvent::Results(results, nav_id, items.len(), term, request));
             },
             Some(_) => {},
             // The command channel is closed when the app is closing.
