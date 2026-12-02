@@ -614,9 +614,13 @@ enum Message {
     NextItem(FItem),
     LoadThumbs,
     LeftPreClick(usize),
-    LeftClick(usize, bool),
+    /// (index captured when the widget was built, path of that item, always-valid)
+    LeftClick(usize, String, bool),
+    /// Index captured when the widget was built; inotify can make it stale.
     MiddleClick(usize),
-    RightClick(i64),
+    /// (index captured when the widget was built, path of that item; empty
+    /// path means the preview pane itself)
+    RightClick(usize, String),
     PathTxtInput(String),
     SearchTxtInput(String),
     Shift(bool),
@@ -1161,16 +1165,30 @@ impl Application for FilePicker {
                 self.row_sizes.borrow_mut().reset(false);
             },
             Message::InoCreate(file) => {
+                // A rename/move reports DELETE then CREATE, and inotify can
+                // report the same path more than once. Reuse the existing
+                // entry instead of appending a duplicate.
+                if self.items.iter().any(|item| item.path == file) {
+                    return Command::none();
+                }
                 let mut item = FItem::new(file.as_str().into(), self.nav_id);
                 let len = self.items.len();
-                item.display_idx = self.displayed.len();
                 item.items_idx = len;
-                self.displayed.push(len);
+                // Respect hidden filtering and the active search view; only
+                // append when the item is meant to be visible. Anything else
+                // gets no display position (usize::MAX) rather than a stale one.
+                item.display_idx = if self.searchbar.is_empty() && (self.conf.show_hidden || !item.hidden) {
+                    self.displayed.push(len);
+                    self.displayed.len() - 1
+                } else {
+                    usize::MAX
+                };
                 if let Some(ts) = self.thumb_sender.as_ref() {
                     tokio::spawn(item.clone().load(ts.clone(), self.icons.clone(), self.conf.thumb_size as u32));
                 }
                 self.items.push(item);
                 self.end_idx += 1;
+                return self.update(Message::LoadThumbs);
             },
             Message::InoDelete(file) => {
                 if let Some(i) = self.items.iter().position(|x|x.path == file) {
@@ -1374,6 +1392,8 @@ impl Application for FilePicker {
                 self.conf.need_update = true;
             },
             Message::Sort(i) => {
+                // Only items in the view have a display position.
+                self.items.iter_mut().for_each(|item| item.display_idx = usize::MAX);
                 match i {
                     1 => self.displayed.sort_by(|a:&usize,b:&usize| unsafe {
                         let x = self.items.get_unchecked(*a);
@@ -1617,6 +1637,8 @@ impl Application for FilePicker {
                 let mut still_running = false;
                 if let SearchEvent::Results(res, nav_id, num_items, term) = *res {
                     if nav_id == self.nav_id && !self.searchbar.is_empty() {
+                        // Only items matched by the search have a display position.
+                        self.items.iter_mut().for_each(|item| item.display_idx = usize::MAX);
                         self.displayed = res[..1000.min(res.len())].into_iter().enumerate().filter_map(|(di,ii)|{
                             self.items.get_mut(ii.0).map(|item|{
                                 item.display_idx = di;
@@ -1705,7 +1727,8 @@ impl Application for FilePicker {
                     let ii = self.displayed[di];
                     if self.items[ii].not_loaded() {
                         if let Some(ts) = self.thumb_sender.as_ref() {
-                            let mut item = mem::replace(&mut self.items[ii], FItem::placeholder(ii, di));
+                            let path = self.items[ii].path.clone();
+                            let mut item = mem::replace(&mut self.items[ii], FItem::placeholder(ii, di, &path));
                             item.view_id = self.view_id;
                             tokio::spawn(item.load(ts.clone(), self.icons.clone(), self.conf.thumb_size as u32));
                             max_load -= 1;
@@ -1717,13 +1740,25 @@ impl Application for FilePicker {
             },
             Message::NextItem(mut doneitem) => {
                 if doneitem.nav_id == self.nav_id {
-                    if doneitem.view_id == self.view_id {
+                    let keep_view = doneitem.view_id == self.view_id;
+                    // Identify the slot by path. The index it was created with
+                    // is stale once inotify adds or removes items, and a blank
+                    // placeholder (LoadThumbs) keeps the path of the item it
+                    // stands in for.
+                    let target = self.items.iter().position(|it| it.path == doneitem.path);
+                    if let Some(k) = target {
+                        doneitem.items_idx = k;
+                        doneitem.display_idx = self.items[k].display_idx;
+                        self.items[k] = doneitem;
+                    }
+                    if keep_view {
                         let mut prev_di = self.last_loaded;
                         while prev_di < self.displayed.len() {
                             let i = self.dtoi(prev_di);
                             if self.items[i].not_loaded() {
                                 if let Some(ts) = self.thumb_sender.as_ref() {
-                                    let mut nextitem = mem::replace(&mut self.items[i], FItem::placeholder(i, prev_di));
+                                    let path = self.items[i].path.clone();
+                                    let mut nextitem = mem::replace(&mut self.items[i], FItem::placeholder(i, prev_di, &path));
                                     nextitem.view_id = self.view_id;
                                     tokio::spawn(nextitem.load(ts.clone(), self.icons.clone(), self.conf.thumb_size as u32));
                                 }
@@ -1732,21 +1767,6 @@ impl Application for FilePicker {
                             prev_di += 1;
                         }
                         self.last_loaded = prev_di + 1;
-                    }
-                    // The slot may have been replaced by a blank placeholder
-                    // (LoadThumbs) or removed outright by inotify while the
-                    // thumbnail decoded. Reconcile by identity rather than
-                    // requiring a blank slot, so items created by inotify can
-                    // land their icon too. `get(j)` still guards the shifted /
-                    // shrunk vec, which is what the out-of-bounds crash was.
-                    let j = doneitem.items_idx;
-                    let target = match self.items.get(j) {
-                        Some(slot) if slot.path == doneitem.path || slot.path.is_empty() => Some(j),
-                        _ => self.items.iter().position(|it| it.path == doneitem.path),
-                    };
-                    if let Some(k) = target {
-                        doneitem.display_idx = self.items[k].display_idx;
-                        self.items[k] = doneitem;
                     }
                 }
             },
@@ -1859,7 +1879,15 @@ impl Application for FilePicker {
             Message::CloseModal => self.modal = FModal::None,
             Message::MiddleClick(iidx) => self.click_item(iidx, false, true, false),
             Message::LeftPreClick(iidx) => self.clicktimer.preclick(iidx),
-            Message::LeftClick(iidx, always_valid) => {
+            Message::LeftClick(_iidx, path, always_valid) => {
+                // The index was captured when the widget was built; inotify can
+                // add or remove items before this lands, so trust the path.
+                let Some(iidx) = self.item_by_path(&path) else {
+                    self.last_clicked = LastClicked::default();
+                    self.clicktimer.reset();
+                    self.view_image = (0, Preview::None);
+                    return Command::none();
+                };
                 match self.clicktimer.click(iidx, always_valid) {
                     ClickType::Single => self.click_item(iidx, self.shift_pressed, self.ctrl_pressed, iidx == self.view_image.0),
                     ClickType::Double => {
@@ -1873,9 +1901,15 @@ impl Application for FilePicker {
                 }
                 return text_input::focus(self.unfocus_id.clone());
             },
-            Message::RightClick(iidx) => {
-                if iidx >= 0 {
-                    let iidx = iidx as usize;
+            Message::RightClick(_iidx, path) => {
+                // An empty path is the preview pane itself being clicked.
+                if !path.is_empty() {
+                    let Some(iidx) = self.item_by_path(&path) else {
+                        self.last_clicked = LastClicked::default();
+                        self.clicktimer.reset();
+                        self.view_image = (0, Preview::None);
+                        return Command::none();
+                    };
                     let item = &self.items[iidx];
                     if item.ftype == FType::Image {
                         self.view_image = (item.items_idx, item.preview());
@@ -2159,36 +2193,39 @@ impl Application for FilePicker {
             } else { 1 };
             let content: iced::Element<'_, Self::Message> = match &self.view_image.1 {
                 Preview::Svg(handle) => {
+                    let pvpath = self.preview_path();
                     mouse_area(container(svg(handle.clone())
                                         .width(Length::Fill)
                                         .height(Length::Fill))
                                    .align_x(alignment::Horizontal::Center)
                                    .align_y(alignment::Vertical::Center)
                                    .width(Length::Fill).height(Length::Fill))
-                        .on_right_press(Message::RightClick(-1))
-                        .on_release(Message::LeftClick(self.view_image.0, true))
+                        .on_right_press(Message::RightClick(0, String::new()))
+                        .on_release(Message::LeftClick(self.view_image.0, pvpath.clone(), true))
                         .into()
                 },
                 Preview::Image(handle) => {
+                    let pvpath = self.preview_path();
                     mouse_area(container(image(handle.clone())
                                         .width(Length::Fill)
                                         .height(Length::Fill))
                                    .align_x(alignment::Horizontal::Center)
                                    .align_y(alignment::Vertical::Center)
                                    .width(Length::Fill).height(Length::Fill))
-                        .on_right_press(Message::RightClick(-1))
-                        .on_release(Message::LeftClick(self.view_image.0, true))
+                        .on_right_press(Message::RightClick(0, String::new()))
+                        .on_release(Message::LeftClick(self.view_image.0, pvpath.clone(), true))
                         .into()
                 },
                 Preview::Gif(frames) => {
+                    let pvpath = self.preview_path();
                     mouse_area(container(gif(&frames)
                                         .width(Length::Fill)
                                         .height(Length::Fill))
                                    .align_x(alignment::Horizontal::Center)
                                    .align_y(alignment::Vertical::Center)
                                    .width(Length::Fill).height(Length::Fill))
-                        .on_right_press(Message::RightClick(-1))
-                        .on_release(Message::LeftClick(self.view_image.0, true))
+                        .on_right_press(Message::RightClick(0, String::new()))
+                        .on_release(Message::LeftClick(self.view_image.0, pvpath.clone(), true))
                         .into()
                 },
                 Preview::None => {
@@ -2617,6 +2654,7 @@ impl FItem {
     fn display_row(&self, last_clicked: &LastClicked, font: Option<iced::Font>) -> (bool, Element<'static, Message>) {
         let mut row = Row::new();
         let idx = self.items_idx;
+        let path = self.path.clone();
         if let Some(h) = &self.thumb_handle {
             let img = image(h.clone()).width(Length::Fixed(25.0));
             row = row.push(img);
@@ -2661,10 +2699,10 @@ impl FItem {
             (false, false) => {
                 mouse_area(container(row).height(ROW_HEIGHT).width(Length::Fill))
             },
-        }.on_release(Message::LeftClick(self.items_idx, false))
-            .on_press(Message::LeftPreClick(self.items_idx))
-            .on_right_press(Message::RightClick(self.items_idx as i64))
-            .on_middle_press(Message::MiddleClick(self.items_idx));
+        }.on_release(Message::LeftClick(idx, path.clone(), false))
+            .on_press(Message::LeftPreClick(idx))
+            .on_right_press(Message::RightClick(idx, path.clone()))
+            .on_middle_press(Message::MiddleClick(idx));
         match (last_clicked.iidx, last_clicked.new) {
             (i, true) if i == idx => {
                 (true, wrapper::locator(clickable).send_info(move|a,b|Message::PositionInfo(Pos::Item,a,b), true).into())
@@ -2695,6 +2733,7 @@ impl FItem {
         if let Some(f) = font { txt = txt.font(f); }
         col = col.push(txt);
         let idx = self.items_idx;
+        let path = self.path.clone();
         let clickable = match (self.isdir(), self.sel) {
             (true, true) => {
                 let dr = iced_drop::droppable(col).on_drop(move |point,_| Message::DropBookmark(idx, point));
@@ -2710,10 +2749,10 @@ impl FItem {
             (false, false) => {
                 mouse_area(container(col).padding(PAD))
             },
-        }.on_release(Message::LeftClick(self.items_idx, false))
-            .on_press(Message::LeftPreClick(self.items_idx))
-            .on_right_press(Message::RightClick(self.items_idx as i64))
-            .on_middle_press(Message::MiddleClick(self.items_idx));
+        }.on_release(Message::LeftClick(idx, path.clone(), false))
+            .on_press(Message::LeftPreClick(idx))
+            .on_right_press(Message::RightClick(idx, path.clone()))
+            .on_middle_press(Message::MiddleClick(idx));
         match (last_clicked.iidx, last_clicked.new) {
             (i, true) if i == idx => {
                 (true, wrapper::locator(clickable).send_info(move|a,b|Message::PositionInfo(Pos::Item,a,b), true).into())
@@ -2759,8 +2798,12 @@ impl FItem {
         }
     }
 
-    fn placeholder(ii: usize, di: usize) -> Self {
+    /// Blank slot standing in for an item whose thumbnail is decoding. Keeps
+    /// the path so its click handlers still identify the right row; the rest
+    /// is cleared so it draws as empty space.
+    fn placeholder(ii: usize, di: usize, path: &str) -> Self {
         let mut ret = FItem(Box::new(Default::default()));
+        ret.path = path.to_string();
         ret.items_idx = ii;
         ret.display_idx = di;
         ret
@@ -3247,6 +3290,19 @@ impl FilePicker {
     #[inline]
     fn dtoi(self: &Self, i: usize) -> usize { self.displayed[i] }
 
+    /// Find an item by the path its widget was built with. Inotify can add or
+    /// remove entries between frames, so an index baked into a widget is
+    /// stale; the path identifies the row the user actually clicked. An empty
+    /// path matches nothing.
+    fn item_by_path(self: &Self, path: &str) -> Option<usize> {
+        if path.is_empty() { None } else { self.items.iter().position(|item| item.path == path) }
+    }
+
+    /// Path of the currently previewed item, empty when nothing is previewed.
+    fn preview_path(&self) -> String {
+        self.items.get(self.view_image.0).map(|item| item.path.clone()).unwrap_or_default()
+    }
+
     /// Find the next or previous visible item that can be previewed.
     /// `deleted_dix` is the display index of the item that was just removed.
     /// Tries forward first (next item), then backward if that fails.
@@ -3502,7 +3558,12 @@ impl FilePicker {
     }
 
     fn click_item(self: &mut Self, ii: usize, shift: bool, ctrl: bool, always_sel: bool) {
-
+        // An item outside the view (filtered out by a search or a hidden
+        // toggle) has no display position and cannot be range-selected.
+        if ii >= self.items.len() || self.items[ii].display_idx == usize::MAX {
+            self.last_clicked = LastClicked::default();
+            return;
+        }
         let isdir = self.items[ii].isdir();
         self.last_clicked = LastClicked{
             new: true,
@@ -3539,6 +3600,9 @@ impl FilePicker {
                 lo = lo.min(self.items[*j].display_idx);
                 hi = hi.max(self.items[*j].display_idx);
             });
+            // An off-view selection can carry a display index past the end of
+            // `displayed`; clamp to what is actually visible.
+            hi = hi.min(self.displayed.len().saturating_sub(1));
             self.show_goto = false;
             for j in lo..=hi {
                 let sel = self.items[self.displayed[j]].isdir() == isdir;
@@ -4053,6 +4117,10 @@ struct ClickTimer {
     preclicked: Option<(usize, Instant)>,
 }
 impl ClickTimer {
+    /// Forget a pending click so a stale index can't become a double click.
+    fn reset(self: &mut Self) {
+        self.preclicked = None;
+    }
     fn preclick(self: &mut Self, idx: usize) {
         self.preclicked = Some((idx, Instant::now()));
     }
