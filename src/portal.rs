@@ -61,7 +61,6 @@ fn build_cumulative_gitignore(start_dir: &Path) -> gitignore::Gitignore {
 
 /// Shared state behind an Arc<RwLock<>>, so clones are just handles to the same data.
 struct IndexerInner {
-    shtate: Arc<AsyncMtx<Shtate>>,
     con: Arc<std::sync::Mutex<rusqlite::Connection>>,
     done_map: HashMap<String,bool>,
     cmd: String,
@@ -76,13 +75,19 @@ struct IndexerInner {
 
 /// Thin handle wrapper — like FItem(Box<FItemb>) pattern.
 /// Cloning Indexer clones the Arc handle; all clones point to the same underlying state.
+///
+/// `shared` is a direct handle to the search-ignore state, deliberately kept
+/// outside the RwLock so it can be locked without holding the Indexer lock.
 #[derive(Clone)]
-struct Indexer(Arc<tokio::sync::RwLock<IndexerInner>>);
+struct Indexer {
+    inner: Arc<tokio::sync::RwLock<IndexerInner>>,
+    shared: Arc<AsyncMtx<Shtate>>,
+}
 
 impl std::ops::Deref for Indexer {
     type Target = tokio::sync::RwLock<IndexerInner>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
@@ -122,12 +127,13 @@ impl Indexer {
     }
     async fn configure(&self, respect_gitignore: bool, search_ignore: String) {
         trace!("Got gitignore configure request: {}", search_ignore);
-        // Update indexer-local state in a scoped block so the lock is released
-        // before we call update_ignore() (which also needs to lock self).
+        // Keep `shared` and the Indexer lock from being held at the same time, so
+        // update_ignore() can never be blocked behind a write guard that is
+        // itself waiting on `shared`.
         {
-            let mut inner = self.write().await;
-            inner.respect_gitignore = respect_gitignore;
-            inner.shtate.lock().await.current_searchignore = search_ignore;
+            let mut shtate = self.shared.lock().await;
+            shtate.current_searchignore = search_ignore;
+            self.write().await.respect_gitignore = respect_gitignore;
         }
         // Rebuild the ignore matcher.
         self.update_ignore().await;
@@ -198,30 +204,34 @@ impl Indexer {
             eprintln!("Portal closing");
             std::process::exit(0);
         }).expect("Error setting Ctrl-C handler");
-        Self(Arc::new(tokio::sync::RwLock::new(IndexerInner {
-            shtate,
-            con,
-            done_map: HashMap::new(),
-            cmd: take(&mut config.indexer_cmd),
-            check: take(&mut config.indexer_check),
-            exts: Box::new(take(&mut config.indexer_exts)).leak().split(',').collect(),
-            search_ignore: gitignore::Gitignore::new("").0,
-            igtxt: String::new(),
-            idx_running: false,
-            indexer_enabled: config.indexer_enabled,
-            respect_gitignore: true,
-        })))
+        Self {
+            inner: Arc::new(tokio::sync::RwLock::new(IndexerInner {
+                con,
+                done_map: HashMap::new(),
+                cmd: take(&mut config.indexer_cmd),
+                check: take(&mut config.indexer_check),
+                exts: Box::new(take(&mut config.indexer_exts)).leak().split(',').collect(),
+                search_ignore: gitignore::Gitignore::new("").0,
+                igtxt: String::new(),
+                idx_running: false,
+                indexer_enabled: config.indexer_enabled,
+                respect_gitignore: true,
+            })),
+            shared: shtate,
+        }
     }
 
     async fn update_ignore(self: &Self) {
-        let inner = self.read().await;
-        let txt = inner.shtate.lock().await.current_searchignore.clone();
-        if txt == inner.igtxt {
+        // Take `shared` without holding the Indexer lock — see configure().
+        let txt = self.shared.lock().await.current_searchignore.clone();
+
+        if txt == self.read().await.igtxt {
             return
         }
-        drop(inner);
         let mut builder = gitignore::GitignoreBuilder::new("");
-        txt.lines().for_each(|line|{builder.add_line(None, line).unwrap();});
+        // Skip unparseable globs instead of panicking: one bad line in the
+        // SearchIgnore section of pikeru.conf would otherwise kill the daemon.
+        txt.lines().for_each(|line|{let _ = builder.add_line(None, line);});
         let ignore = match builder.build() {
             Ok(gi) => gi,
             Err(e) => {
@@ -235,7 +245,10 @@ impl Indexer {
     }
 
     async fn indexer_online(&self) -> bool {
-        match tokio::process::Command::new("sh").arg("-c").arg(&self.read().await.check).output().await {
+        // Copy `check` first: holding the read guard across .output().await stalls
+        // every write() for as long as the check command takes.
+        let check = self.read().await.check.clone();
+        match tokio::process::Command::new("sh").arg("-c").arg(&check).output().await {
             Ok(out) => out.status.success(),
             Err(_) => false,
         }
@@ -290,7 +303,8 @@ impl Indexer {
         if stat == Entry::Done {
             return true;
         }
-        let cmd = format!("{} {}", self.read().await.cmd, shquote(path.to_string_lossy().as_ref()));
+        // Copy `cmd` first, as in indexer_online().
+        let cmd = format!("{} {}", self.read().await.cmd.clone(), shquote(path.to_string_lossy().as_ref()));
         match tokio::process::Command::new("sh").arg("-c").arg(&cmd).output().await {
             Ok(out) => {
                 if !out.status.success() || out.stdout.len() == 0 {
@@ -683,7 +697,8 @@ impl FilePicker {
         let mut gotfirst = false;
         let mut arr = Vec::new();
         let mut builder = gitignore::GitignoreBuilder::new("");
-        self.shtate.lock().await.current_searchignore.lines().for_each(|line|{
+        let searchignore = self.shtate.lock().await.current_searchignore.clone();
+        searchignore.lines().for_each(|line|{
             let _ = builder.add_line(None, line);
         });
         let ignorer = builder.build().ok();

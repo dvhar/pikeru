@@ -1508,3 +1508,37 @@ extensions = txt,cache,log,tmp,png,jpg
     let count = common::count_descriptions(&conn);
     assert_eq!(count, 0, "No files should be indexed when indexer is disabled after configure");
 }
+
+/// A malformed glob in the SearchIgnore section used to panic the daemon via
+/// unwrap() in update_ignore(). It must be skipped, not fatal.
+#[test]
+fn test_bad_searchignore_glob_does_not_kill_portal() {
+    let ws = test_workspace();
+    let fp_cmd = common::create_mock_wrapper(&ws, &[]);
+    let (db_path, conf) = write_indexer_test_config_with_cmd(
+        &ws,
+        fp_cmd.to_str().unwrap(),
+        "echo indexed",
+    );
+
+    let guard = PortalGuard::new(db_path.to_str().unwrap(), conf.to_str().unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    let client = PortalClient::new(&guard.service_name, &guard.object_path);
+
+    // "a{b" is an invalid gitignore glob (unclosed brace).
+    assert!(client.configure_indexer(false, "a{b\n*.cache").is_ok());
+
+    let root = create_indexable_tree(&ws);
+    fs::write(root.join("data.cache"), "cached").unwrap();
+
+    assert!(client.update_index(&[root.to_str().unwrap()]).is_ok());
+    std::thread::sleep(Duration::from_millis(800));
+
+    // Portal still alive and serving.
+    let open = client.open_file(false, false);
+    assert!(open.is_ok(), "Portal died after a bad SearchIgnore glob: {:?}", open.err());
+
+    let count = { let conn = open_test_db(db_path.to_str().unwrap()); common::count_descriptions(&conn) };
+    assert!(count > 0, "Valid patterns should still apply after a bad glob is skipped");
+}
+

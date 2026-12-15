@@ -298,6 +298,30 @@ impl PortalClient {
         self._dbus_method("clear_queue", &[&self.service_name, &self.object_path])
     }
 
+    /// Like clear_index_queue(), but fails instead of blocking forever. Use for
+    /// calls that could deadlock, so a regression fails the test in bounded time.
+    pub fn clear_index_queue_timed(&self, timeout: Duration) -> Result<(), String> {
+        self._wait_for_portal()?;
+        self._dbus_method_timed("clear_queue", &[&self.service_name, &self.object_path], timeout)
+    }
+
+    /// Configure with a hard deadline, so a lock-ordering deadlock surfaces as a
+    /// test failure rather than a hang.
+    pub fn configure_indexer_timed(
+        &self,
+        respect_gitignore: bool,
+        search_ignore: &str,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self._wait_for_portal()?;
+        let gi_str = if respect_gitignore { "true" } else { "false" };
+        self._dbus_method_timed(
+            "configure",
+            &[&self.service_name, &self.object_path, gi_str, search_ignore],
+            timeout,
+        )
+    }
+
     fn _wait_for_portal(&self) -> Result<(), String> {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/dbus_call.py").to_string_lossy().into_owned();
@@ -312,6 +336,59 @@ impl PortalClient {
             std::thread::sleep(Duration::from_millis(wait_ms));
         }
         Err(format!("Portal not ready after ~2s: service={}", self.service_name))
+    }
+
+    /// _dbus_method with a wall-clock deadline, so a lock-ordering deadlock
+    /// fails the test instead of hanging it.
+    ///
+    /// The deadline is enforced in Rust rather than with `timeout(1)`: a call may
+    /// legitimately take seconds while the indexer is busy, and distinguishing a
+    /// real timeout from a slow-but-healthy portal needs the child's own output.
+    fn _dbus_method_timed(&self, method: &str, args: &[&str], deadline: Duration) -> Result<(), String> {
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/dbus_call.py").to_string_lossy().into_owned();
+        let mut cmd_args: Vec<String> = vec![script, method.to_string()];
+        for a in args { cmd_args.push(a.to_string()); }
+
+        let mut child = Command::new("python3")
+            .args(&cmd_args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("python3 failed: {}", e))?;
+
+        let start = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if start.elapsed() > deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "{} did not return within {:?} — portal is hung",
+                            method, deadline
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(format!("{} wait failed: {}", method, e)),
+            }
+        };
+
+        // Reap the pipes so the child can't block on a full buffer.
+        let stdout = child.stdout.map(|mut s| { let mut v = String::new();
+            use std::io::Read; let _ = s.read_to_string(&mut v); v }).unwrap_or_default();
+        let stderr = child.stderr.map(|mut s| { let mut v = String::new();
+            use std::io::Read; let _ = s.read_to_string(&mut v); v }).unwrap_or_default();
+
+        let stdout = stdout.trim();
+        if !status.success() {
+            return Err(format!("{} exited {:?}: {}", method, status.code(), stderr.trim()));
+        }
+        if stdout == "OK" { Ok(()) } else {
+            Err(format!("{} returned: {} {}", method, stdout, stderr.trim()))
+        }
     }
 
     fn _dbus_method(&self, method: &str, args: &[&str]) -> Result<(), String> {
