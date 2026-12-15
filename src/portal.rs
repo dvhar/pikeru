@@ -59,6 +59,52 @@ fn build_cumulative_gitignore(start_dir: &Path) -> gitignore::Gitignore {
     builder.build().unwrap_or(gitignore::Gitignore::new("").0)
 }
 
+/// Default limit for a single indexer subprocess. The indexer talks to a caption
+/// server over the network, and a server that accepts the connection but never
+/// answers would otherwise stall indexing forever — the portal is stuck on that
+/// one file with nothing logged. Override with `timeout` in [indexer].
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run `sh -c cmd`, killing the whole process tree if it exceeds `limit`.
+///
+/// Returns the output on success, or an error describing the timeout otherwise.
+/// The child gets its own process group because these are shell pipelines:
+/// killing only the shell would orphan whatever it started.
+async fn run_with_timeout(cmd: &str, limit: Duration) -> std::io::Result<std::process::Output> {
+    use tokio::process::Command;
+
+    let timed_out = Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("timed out after {}s", limit.as_secs()),
+    ));
+
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0)
+        .spawn()?;
+
+    // process_group(0) makes the child its own group leader, so its pid *is* the
+    // group id — `kill -<pid>` reaches the whole tree, not just the shell.
+    let pgid = match child.id() { Some(p) => p as i64, None => return timed_out };
+
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(res) => res,
+        // wait_with_output() was dropped mid-wait, so the child may still run.
+        Err(_) => {
+            let _ = Command::new("kill")
+                .arg("-9")
+                .arg(format!("-{}", pgid))
+                .status()
+                .await;
+            timed_out
+        }
+    }
+}
+
 /// Shared state behind an Arc<RwLock<>>, so clones are just handles to the same data.
 struct IndexerInner {
     con: Arc<std::sync::Mutex<rusqlite::Connection>>,
@@ -67,6 +113,7 @@ struct IndexerInner {
     check: String,
     exts: Vec<&'static str>,
     search_ignore: gitignore::Gitignore,
+    cmd_timeout: Duration,
     igtxt: String,
     idx_running: bool,
     indexer_enabled: bool,
@@ -212,6 +259,7 @@ impl Indexer {
                 check: take(&mut config.indexer_check),
                 exts: Box::new(take(&mut config.indexer_exts)).leak().split(',').collect(),
                 search_ignore: gitignore::Gitignore::new("").0,
+                cmd_timeout: config.cmd_timeout,
                 igtxt: String::new(),
                 idx_running: false,
                 indexer_enabled: config.indexer_enabled,
@@ -247,10 +295,10 @@ impl Indexer {
     async fn indexer_online(&self) -> bool {
         // Copy `check` first: holding the read guard across .output().await stalls
         // every write() for as long as the check command takes.
-        let check = self.read().await.check.clone();
-        match tokio::process::Command::new("sh").arg("-c").arg(&check).output().await {
+        let (check, limit) = { let i = self.read().await; (i.check.clone(), i.cmd_timeout) };
+        match run_with_timeout(&check, limit).await {
             Ok(out) => out.status.success(),
-            Err(_) => false,
+            Err(e) => { warn!("Indexer check failed: {}", e); false },
         }
     }
 
@@ -304,22 +352,27 @@ impl Indexer {
             return true;
         }
         // Copy `cmd` first, as in indexer_online().
-        let cmd = format!("{} {}", self.read().await.cmd.clone(), shquote(path.to_string_lossy().as_ref()));
-        match tokio::process::Command::new("sh").arg("-c").arg(&cmd).output().await {
+        let (cmd, limit) = { let i = self.read().await;
+            (format!("{} {}", i.cmd, shquote(path.to_string_lossy().as_ref())), i.cmd_timeout) };
+        match run_with_timeout(&cmd, limit).await {
             Ok(out) => {
                 if !out.status.success() || out.stdout.len() == 0 {
-                    error!("CMD FAILED {}: {}", cmd, unsafe { std::str::from_utf8_unchecked(&out.stderr) });
+                    error!("CMD FAILED {}: {}", cmd, String::from_utf8_lossy(&out.stderr));
                     return self.indexer_online().await;
                 } else {
-                    let description = unsafe { std::str::from_utf8_unchecked(&out.stdout) };
+                    let description = String::from_utf8_lossy(&out.stdout).to_string();
                     trace!("{:?} DESC:{}", path, description.trim());
                     self.save(dir, &fname, &description, mtime, stat).await;
                     return true;
                 }
             },
-            Err(e) => {error!("Process error: {}", e)},
-        };
-        return self.indexer_online().await;
+            // Names the file that stalled, which is what was missing when a
+            // wedged caption server left indexing silently stuck.
+            Err(e) => {
+                error!("CMD FAILED {:?}: {}", path, e);
+                return self.indexer_online().await;
+            },
+        }
     }
 
     async fn update_dir(self: &Self, dir: &String) -> DirResult {
@@ -440,6 +493,7 @@ struct Config {
     indexer_check: String,
     indexer_exts: String,
     indexer_enabled: bool,
+    cmd_timeout: Duration,
     use_prev_path_for_save: bool,
 }
 
@@ -485,6 +539,11 @@ check = curl http://127.0.0.1:7860/sdapi/v1/interrogate
 
 # comma-separated list of file types that 'cmd' can process.
 extensions = png,jpg,jpeg,gif,webp,tiff,bmp
+
+# seconds a single 'cmd' or 'check' invocation may take before it is killed.
+# Raise this for large images or a slow server; it bounds how long a wedged
+# indexer can stall indexing.
+timeout = 120
 "#;
         fs::write(target_path, content.trim_start()).expect("Unable to create config file");
     }
@@ -547,6 +606,7 @@ extensions = png,jpg,jpeg,gif,webp,tiff,bmp
         let mut indexer_check = "".to_string();
         let mut indexer_exts = "".to_string();
         let mut indexer_enabled = false;
+        let mut cmd_timeout = DEFAULT_CMD_TIMEOUT;
         let mut use_prev_path_for_save = false;
         let mut log_level = "info".to_string();
         let mut dbus_service = String::from("org.freedesktop.impl.portal.desktop.pikeru");
@@ -578,6 +638,11 @@ extensions = png,jpg,jpeg,gif,webp,tiff,bmp
                                 "check" => indexer_check = v.to_string(),
                                 "extensions" => indexer_exts = v.to_string(),
                                 "enable" => indexer_enabled = v.parse().unwrap_or(false),
+                                // Seconds a single indexer subprocess may run.
+                                "timeout" => match v.parse::<u64>() {
+                                    Ok(secs) if secs > 0 => cmd_timeout = Duration::from_secs(secs),
+                                    _ => eprintln!("Invalid indexer timeout: {}. Using {}s", v, DEFAULT_CMD_TIMEOUT.as_secs()),
+                                },
                                 _ => eprintln!("Unknown indexer config value:{}", line),
                             }
                         },
@@ -628,6 +693,7 @@ extensions = png,jpg,jpeg,gif,webp,tiff,bmp
             indexer_check: tilda(&home, &indexer_check).to_string(),
             indexer_exts,
             indexer_enabled,
+            cmd_timeout,
             home,
             db_path: db_path_override.unwrap_or(default_db),
             dbus_service,

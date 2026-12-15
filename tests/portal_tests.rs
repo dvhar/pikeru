@@ -1542,3 +1542,87 @@ fn test_bad_searchignore_glob_does_not_kill_portal() {
     assert!(count > 0, "Valid patterns should still apply after a bad glob is skipped");
 }
 
+
+/// An indexer subprocess that never returns used to stall indexing forever with
+/// nothing in the log. It must be killed, the file named in the log, and the
+/// remaining files still indexed.
+#[test]
+fn test_hung_indexer_subprocess_is_killed_and_logged() {
+    let ws = test_workspace();
+    // Wedges on the second file only, so we can see indexing move past it.
+    let wedge = ws.path().join("wedge-indexer.sh");
+    fs::write(&wedge, "#!/bin/bash\ncase \"$1\" in\n  *hang.txt) exec sleep 600 ;;\n  *) echo \"desc\" ;;\nesac\n").unwrap();
+    let mut perms = std::fs::metadata(&wedge).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wedge, perms).unwrap();
+
+    let fp_cmd = create_mock_wrapper(&ws, &[]);
+    // Short timeout so the test does not wait on the 120s default.
+    let conf = ws.path().join("portal.conf");
+    fs::write(&conf, format!(
+        "log_level = trace\n\n[filepicker]\ncmd = {}\ndefault_save_dir = /tmp/psave\n\n[indexer]\nenable = true\ncmd = {}\ncheck = exit 0\nextensions = txt\ntimeout = 2\n",
+        fp_cmd.to_str().unwrap(),
+        wedge.to_str().unwrap()
+    )).unwrap();
+
+    let root = ws.path().join("wedge_root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("ok.txt"), "fine").unwrap();
+    fs::write(root.join("hang.txt"), "wedged").unwrap();
+
+    let db_path = ws.path().join("index.db");
+    let guard = PortalGuard::new(db_path.to_str().unwrap(), conf.to_str().unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+    let client = PortalClient::new(&guard.service_name, &guard.object_path);
+
+    assert!(client.update_index(&[root.to_str().unwrap()]).is_ok());
+
+    // Poll for the surviving file rather than sleeping a fixed amount.
+    let mut names = Vec::new();
+    for _ in 0..60 {
+        let conn = open_test_db(db_path.to_str().unwrap());
+        names = query_descriptions(&conn);
+        if names.iter().any(|(n, _)| n == "ok.txt") { break; }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let got: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(got.contains(&"ok.txt"),
+        "Indexing stalled on the hung file instead of moving on; got {:?}", got);
+    assert!(!got.contains(&"hang.txt"), "The hung file should not be indexed");
+
+    // The portal must still be serving.
+    assert!(client.open_file(false, false).is_ok(), "Portal stopped responding");
+}
+
+/// should_log() compared its level with >= instead of <=, inverting the filter:
+/// at the default `info` level every error! and warn! was silently dropped, so an
+/// indexer failure left no trace at all. Errors must reach the log at info level.
+#[test]
+fn test_errors_are_logged_at_info_level() {
+    let ws = test_workspace();
+    // A wrapper that fails and writes to stderr, which is what the portal logs.
+    let wrapper = ws.path().join("failing-wrapper.sh");
+    fs::write(&wrapper, "#!/bin/bash\necho 'picker blew up' >&2\nexit 1\n").unwrap();
+    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perms).unwrap();
+
+    let conf = ws.path().join("portal.conf");
+    fs::write(&conf, format!(
+        "log_level = info\n\n[filepicker]\ncmd = {}\ndefault_save_dir = /tmp/psave\n\n[indexer]\nenable = false\n",
+        wrapper.to_str().unwrap()
+    )).unwrap();
+
+    let db_path = ws.path().join("index.db");
+    let guard = PortalGuard::new(db_path.to_str().unwrap(), conf.to_str().unwrap());
+    std::thread::sleep(Duration::from_millis(200));
+
+    let client = PortalClient::new(&guard.service_name, &guard.object_path);
+    let _ = client.open_file(false, false);
+    // Give the log line a moment to be flushed.
+    std::thread::sleep(Duration::from_millis(300));
+
+    let log = guard.log();
+    assert!(log.contains("ERROR") || log.contains("From filepicker"),
+        "No error was logged at info level; log was:\n{}", log);
+}

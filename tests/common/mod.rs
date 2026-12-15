@@ -165,6 +165,9 @@ pub struct PortalGuard {
     child: Option<std::process::Child>,
     pub service_name: String,
     pub object_path: String,
+    /// Path of the file the portal's stderr is redirected to, so tests can assert
+    /// on what it logged. Removed when the guard is dropped.
+    pub log_path: PathBuf,
 }
 
 impl PortalGuard {
@@ -173,9 +176,14 @@ impl PortalGuard {
     pub fn new(db_path: &str, config_path: &str) -> Self {
         let (svc, obj) = make_unique_name();
         let portal_bin = env!("CARGO_BIN_EXE_portal");
+        let log_path = std::env::temp_dir().join(format!("pikeru_portal_{}.log", svc.replace('.', "_")));
+        let log = std::fs::File::create(&log_path).expect("Failed to create portal log file");
+        let err = log.try_clone().unwrap();
         let mut child = std::process::Command::new(portal_bin)
             .args(["-c", config_path, "-d", db_path])
             .args(["-s", &svc]).args(["-p", &obj])
+            .stderr(std::process::Stdio::from(err))
+            .stdout(std::process::Stdio::from(log))
             .spawn().expect("Failed to spawn portal binary");
 
         // Verify portal is still running before waiting
@@ -199,6 +207,7 @@ impl PortalGuard {
                         child: Some(child),
                         service_name: svc,
                         object_path: obj,
+                        log_path,
                     };
                 }
             }
@@ -211,6 +220,11 @@ impl PortalGuard {
         }
     }
 
+    /// The portal's stderr, read while it is still running.
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
     #[allow(dead_code)]
     pub fn dispose(self) {}
 }
@@ -221,6 +235,7 @@ impl Drop for PortalGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let _ = std::fs::remove_file(&self.log_path);
     }
 }
 

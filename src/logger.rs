@@ -86,8 +86,13 @@ impl Builder {
 }
 
 /// Decide at runtime whether a message should be emitted.
+///
+/// `LevelFilter` is ordered from least to most verbose (Off < Error < Trace), so a
+/// message passes when its level is at least as severe as the configured minimum.
+/// This test used to be `>=`, which inverted it: with the default `info`, every
+/// error! and warn! was silently dropped and only debug/trace came through.
 pub(crate) fn should_log(_module_path: &str, level: LevelFilter) -> bool {
-    level as u8 >= GLOBAL_LEVEL.load(std::sync::atomic::Ordering::SeqCst)
+    level as u8 <= GLOBAL_LEVEL.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 // ── The five exported macros ────────────────────────────────────────────

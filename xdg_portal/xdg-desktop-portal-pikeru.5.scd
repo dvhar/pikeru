@@ -39,6 +39,7 @@ enable = true
 cmd = python /opt/pikeru/indexer/img_indexer.py http://10.0.0.10:7860/sdapi/v1/interrogate
 check = curl http://10.0.0.10:7860/sdapi/v1/interrogate
 extensions = png,jpg,jpeg,gif,webp,tiff,bmp
+timeout = 120
 
 ```
 
@@ -118,6 +119,13 @@ portal to build an index that enables searching files by semantic content.
 	the list will not be indexed.
 
 	Default value is a list of image formats that stable diffusion can handle.
+
+**timeout** = _seconds_
+	How long a single cmd or check invocation may run before it is killed. This
+	bounds how long an unresponsive indexer server can stall indexing of a
+	directory; the file that timed out is named in the log.
+
+	Default value is 120. Raise it for very large images or a slow server.
 
 # THE OTHER CONFIG FILE
 
