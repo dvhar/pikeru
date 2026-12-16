@@ -1931,23 +1931,31 @@ impl Application for FilePicker {
                         }
                     }
                 } else if self.conf.dir() {
-                    let sel = Path::new(match self.items.iter().find(|item|item.sel) {
-                        Some(item) => &item.path,
-                        None => &self.pathbar,
-                    });
-                    if sel.is_dir() {
-                        if seltype == SelType::Click {
-                            self.dirs = vec![self.items.iter().find(|it|it.sel).unwrap().path.clone()];
-                            return self.update(Message::LoadDir);
-                        } else {
-                            println!("{}", sel.to_string_lossy());
-                            self.exit();
+                    let selected_dirs: Vec<String> = match seltype {
+                        SelType::TxtEntr => vec![self.pathbar.clone()],
+                        _ => self.items.iter().filter(|item| item.sel && item.isdir())
+                            .map(|item| item.path.clone()).collect(),
+                    };
+                    if selected_dirs.is_empty() {
+                        // No dirs selected — fall back to pathbar (navigate or print parent)
+                        let sel = Path::new(&self.pathbar);
+                        if sel.is_dir() {
+                            if seltype == SelType::Click {
+                                self.dirs = vec![self.pathbar.clone()];
+                                return self.update(Message::LoadDir);
+                            } else {
+                                println!("{}", self.pathbar);
+                                self.exit();
+                            }
                         }
-                    } else if sel.is_file() {
-                        if let Some(p) = sel.parent() {
-                            println!("{}", p.to_string_lossy());
-                            self.exit();
-                        }
+                    } else if seltype == SelType::Click && selected_dirs.len() == 1 {
+                        // Single-click navigates into the dir
+                        self.dirs = vec![selected_dirs[0].clone()];
+                        return self.update(Message::LoadDir);
+                    } else {
+                        // Print all selected dirs (button press or multi-select)
+                        println!("{}", selected_dirs.join("\n"));
+                        self.exit();
                     }
                 } else {
                     let pb =  FItem::new(PathBuf::from(&self.pathbar), self.nav_id);
