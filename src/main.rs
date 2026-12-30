@@ -210,6 +210,8 @@ struct Config {
     forget_changes: bool,
     do_index: bool,
     show_hidden: bool,
+    fuzzy_search: bool,
+    recursive_search: bool,
     show_sidebar: bool,
     icon_theme: Option<String>,
     font_name: Option<String>,
@@ -316,13 +318,15 @@ impl Config {
         let mut window_size: Size = Size { width: 1024.0, height: 768.0 };
         let mut dpi_scale: f32 = 1.0;
         let mut show_hidden = false;
+        let mut fuzzy_search = true;
+        let mut recursive_search = true;
         let mut delete_confirmation = DelConfirm::Key;
         let mut icon_theme: Option<String> = None;
         let mut font_name: Option<String> = None;
         let mut terminal = String::new();
         let mut auto_icon_threshold: Option<usize> = None;
         let mut command_confirmation: bool = false;
-        let mut opts_missing = 13;
+        let mut opts_missing = 15;
         let mut resizeable = match std::env::var("XDG_CURRENT_DESKTOP").unwrap_or("".to_string()).to_lowercase().as_str() {
             "i3"|"sway"|"dwm"|"dwl"|"hyprland"|"bspwm"|"awesome"|"xmonad"|"qtile"|"spectrwm"|"herbstluftwm"|"notion" => TriBool::OnlyNotPortal,
             _ => TriBool::True,
@@ -352,6 +356,8 @@ impl Config {
                             "dpi_scale" => { opts_missing -= 1; dpi_scale = v.parse().unwrap() },
                             "respect_gitignore" => { opts_missing -= 1; respect_gitignore = v.parse().unwrap() },
                             "show_hidden" => { opts_missing -= 1; show_hidden = v.parse().unwrap() },
+                            "fuzzy_search" => { opts_missing -= 1; fuzzy_search = v.parse().unwrap() },
+                            "recursive_search" => { opts_missing -= 1; recursive_search = v.parse().unwrap() },
                             "delete_confirmation" => {
                                 opts_missing -= 1;
                                 delete_confirmation = match v.to_lowercase().as_str() {
@@ -468,6 +474,8 @@ impl Config {
             resizeable,
             resizeable_flag,
             show_hidden,
+            fuzzy_search,
+            recursive_search,
             delete_confirmation,
             show_sidebar: !matches.opt_present("s"),
             icon_theme,
@@ -512,6 +520,8 @@ sort_by = {}
 respect_gitignore = {}
 icon_view = {}
 show_hidden = {}
+fuzzy_search = {}
+recursive_search = {}
 # delete_confirmation can be true|false|key|click
 delete_confirmation = {}
 # command_confirmation: ask before running user-specified commands on files
@@ -531,6 +541,8 @@ auto_icon_threshold = {}
                 self.respect_gitignore,
                 self.icon_view,
                 self.show_hidden,
+                self.fuzzy_search,
+                self.recursive_search,
                 self.delete_confirmation,
                 self.command_confirmation,
                 self.icon_theme.as_deref().unwrap_or(""),
@@ -589,7 +601,7 @@ enum SearchEvent {
     AddView(Vec<usize>),
     AddSemantics(Vec<(String,String)>),
     Results(Vec<(usize, i64)>, u8, usize, String, u64),
-    Search(String, u64),
+    Search(String, u64, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -635,6 +647,7 @@ enum Message {
     ArrowKey(Named),
     ShowHidden(bool),
     SetRecursive(bool),
+    SetFuzzySearch(bool),
     RunCmd(usize),
     InoDelete(String),
     InoCreate(String),
@@ -1011,7 +1024,6 @@ struct FilePicker {
     content_viewport: Rectangle,
     content_y: f32,
     content_height: f32,
-    recursive_search: bool,
     show_goto: bool,
     goto_paths: Vec<String>,
     show_theme_pane: bool,
@@ -1116,7 +1128,6 @@ impl Application for FilePicker {
                 content_viewport: Rectangle::default(),
                 content_height: 0.0,
                 content_y: 0.0,
-                recursive_search: true,
                 show_goto: false,
                 goto_paths: vec![],
                 show_theme_pane: false,
@@ -1350,13 +1361,19 @@ impl Application for FilePicker {
                 return Command::none();
             }
             Message::SetRecursive(rec) => {
-                self.recursive_search = rec;
+                self.conf.recursive_search = rec;
+                self.conf.need_update = true;
                 if let Some(rs) = self.recurse_updater.as_ref() {
                     if rs.send(RecMsg::SetRecursive(rec)).is_err() {
                         self.recurse_updater = None;
                     }
                 }
                 self.update_searcher_visible(self.search_candidates());
+            },
+            Message::SetFuzzySearch(fuzzy) => {
+                self.conf.fuzzy_search = fuzzy;
+                self.conf.need_update = true;
+                self.request_search();
             },
             Message::ShowHidden(show) => {
                 self.conf.show_hidden = show;
@@ -1585,7 +1602,8 @@ impl Application for FilePicker {
                 self.ino_updater = Some(txino);
                 self.thumb_sender = Some(fichan);
                 tokio::spawn(recursive_add(recurse_cmds, more_files, txrec.clone(), txsrch,
-                                           self.conf.gitignore.clone(), self.conf.respect_gitignore, self.conf.do_index));
+                                           self.conf.gitignore.clone(), self.conf.respect_gitignore, self.conf.do_index,
+                                           self.conf.recursive_search));
                 self.recurse_updater = Some(txrec);
                 tokio::spawn(search_loop(search_cmds, search_res));
                 return self.update(Message::LoadDir);
@@ -1635,7 +1653,7 @@ impl Application for FilePicker {
                     let mut new_displayed = vec![];
                     let paths = next_items.iter_mut().enumerate().map(|(i,fitem)| {
                         fitem.items_idx = self.items.len() + i;
-                        if self.recursive_search && (self.conf.show_hidden || !fitem.hidden) {
+                        if self.conf.recursive_search && (self.conf.show_hidden || !fitem.hidden) {
                             new_displayed.push(fitem.items_idx);
                         }
                         fitem.path.clone()
@@ -3663,7 +3681,7 @@ impl FilePicker {
 
     fn search_candidates(&self) -> Vec<usize> {
         self.items.iter().enumerate().filter_map(|(i, item)| {
-            ((self.recursive_search || !item.recursed) && (self.conf.show_hidden || !item.hidden)).then_some(i)
+            ((self.conf.recursive_search || !item.recursed) && (self.conf.show_hidden || !item.hidden)).then_some(i)
         }).collect()
     }
 
@@ -3695,7 +3713,7 @@ impl FilePicker {
     fn request_search(&mut self) {
         if !self.searchbar.is_empty() {
             self.search_request = self.search_request.wrapping_add(1);
-            self.send_search_events([SearchEvent::Search(self.searchbar.clone(), self.search_request)]);
+            self.send_search_events([SearchEvent::Search(self.searchbar.clone(), self.search_request, self.conf.fuzzy_search)]);
             self.search_running = self.search_commander.is_some();
         }
     }
@@ -3746,7 +3764,8 @@ impl FilePicker {
             Item::new(menu_button("Sort Newest first", Message::Sort(3))),
             Item::new(menu_button("Sort Oldest first", Message::Sort(4))),
             Item::new(menu_button_checkbox("Show Hidden", self.conf.show_hidden, Message::ShowHidden(!self.conf.show_hidden))),
-            Item::new(menu_button_checkbox("Recursive Search", self.recursive_search, Message::SetRecursive(!self.recursive_search))),
+            Item::new(menu_button_checkbox("Recursive Search", self.conf.recursive_search, Message::SetRecursive(!self.conf.recursive_search))),
+            Item::new(menu_button_checkbox("Fuzzy Search", self.conf.fuzzy_search, Message::SetFuzzySearch(!self.conf.fuzzy_search))),
             Item::new(Element::<Message, iced::Theme, iced::Renderer>::from(text(format!("Thumbnail size:{}", self.conf.thumb_size)))),
             Item::new(Element::<Message, iced::Theme, iced::Renderer>::from(slider(50.0..=500.0, self.conf.thumb_size, Message::Thumbsize))),
             Item::new(menu_button("Themes & Fonts", Message::ToggleThemePane)),
@@ -4252,17 +4271,39 @@ async fn search_loop(mut commands: UReceiver<SearchEvent>,
                     }
                 });
             },
-            Some(SearchEvent::Search(term, request)) => {
+            Some(SearchEvent::Search(term, request, fuzzy)) => {
+                let lowercase_term = term.to_lowercase();
+                let case_sensitive = term.chars().any(|c| c.is_ascii_uppercase());
+                let substring_match = |text: &str| {
+                    if case_sensitive {
+                        text.contains(term.as_str())
+                    } else {
+                        text.to_lowercase().contains(lowercase_term.as_str())
+                    }
+                };
                 let mut results = displayed.iter().filter_map(|i| {
                     let item = &items[*i];
                     let path = Path::new(item.path.as_str());
-                    let name_match = matcher.fuzzy_match(match path.file_name() {
+                    let name = match path.file_name() {
                         Some(p) => p.to_string_lossy(),
                         None => path.to_string_lossy(),
-                    }.as_ref(), term.as_str());
-                    let sem_match = match item.text {
-                        Some(text) => matcher.fuzzy_match(text, term.as_str()),
-                        None => None,
+                    };
+                    let (name_match, sem_match) = if fuzzy {
+                        (
+                            matcher.fuzzy_match(name.as_ref(), term.as_str()),
+                            match item.text {
+                                Some(text) => matcher.fuzzy_match(text, term.as_str()),
+                                None => None,
+                            },
+                        )
+                    } else {
+                        (
+                            substring_match(name.as_ref()).then_some(1),
+                            match item.text {
+                                Some(text) => substring_match(text).then_some(1),
+                                None => None,
+                            },
+                        )
                     };
                     match (name_match, sem_match) {
                         (Some(a), Some(b)) => Some((*i, a.max(b))),
@@ -4295,9 +4336,10 @@ async fn recursive_add(mut updates: UReceiver<RecMsg>,
                        semchan: USender<SearchEvent>,
                        gitignore_txt: String,
                        respect_gitignore: bool,
-                       do_index: bool) {
+                       do_index: bool,
+                       initial_recursive: bool) {
     let mut nav_id = 0;
-    let mut recursive = true;
+    let mut recursive = initial_recursive;
     let mut dirs = vec![];
     let mut ignores: Vec<Vec<Arc<gitignore::Gitignore>>> = vec![];
     let mut indexer = IndexProxy::new(do_index).await;

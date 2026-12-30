@@ -49,13 +49,36 @@ async fn search_includes_visible_files_added_to_an_empty_directory() {
 
     sender.send(SearchEvent::NewItems(vec![], 7)).unwrap();
     sender.send(SearchEvent::NewView(vec![])).unwrap();
-    sender.send(SearchEvent::Search("report".into(), 1)).unwrap();
+    sender.send(SearchEvent::Search("report".into(), 1, true)).unwrap();
     assert!(matches!(receiver.recv().await, Some(SearchEvent::Results(found, 7, 0, _, 1)) if found.is_empty()));
 
     sender.send(SearchEvent::AddItems(vec!["/dir/report.txt".into(), "/dir/.report.txt".into()])).unwrap();
     sender.send(SearchEvent::AddView(vec![0])).unwrap();
-    sender.send(SearchEvent::Search("report".into(), 2)).unwrap();
+    sender.send(SearchEvent::Search("report".into(), 2, true)).unwrap();
     assert!(matches!(receiver.recv().await, Some(SearchEvent::Results(found, 7, 2, _, 2)) if found.len() == 1 && found[0].0 == 0));
+
+    drop(sender);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn substring_search_uses_smart_case_when_fuzzy_search_is_disabled() {
+    let (sender, commands) = unbounded_channel();
+    let (results, mut receiver) = unbounded_channel();
+    let worker = tokio::spawn(search_loop(commands, results));
+
+    sender.send(SearchEvent::NewItems(vec![
+        "/dir/Report.TXT".into(),
+        "/dir/report.txt".into(),
+        "/dir/r-e-p-o-r-t.txt".into(),
+    ], 7)).unwrap();
+    sender.send(SearchEvent::NewView(vec![0, 1, 2])).unwrap();
+    sender.send(SearchEvent::Search("report".into(), 1, false)).unwrap();
+
+    assert!(matches!(receiver.recv().await, Some(SearchEvent::Results(found, 7, 3, _, 1)) if found.len() == 2 && found.iter().all(|(i, _)| *i < 2)));
+
+    sender.send(SearchEvent::Search("Report".into(), 2, false)).unwrap();
+    assert!(matches!(receiver.recv().await, Some(SearchEvent::Results(found, 7, 3, _, 2)) if found.len() == 1 && found[0].0 == 0));
 
     drop(sender);
     worker.await.unwrap();
